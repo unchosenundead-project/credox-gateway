@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
     .route("/api/v1/users", get(get_all_users)) 
         .route("/api/v1/scoring/:wallet", get(get_wallet_scoring))
+        .route("/api/v1/scoring/html/:wallet", get(get_wallet_profile_html))
         .layer(cors)
         .with_state(db);
 
@@ -105,6 +106,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+async fn get_wallet_profile_html(
+    Path(wallet): Path<String>,
+    State(db): State<DatabaseConnection>,
+) -> impl IntoResponse {
+    let active_score = score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default().unwrap();
+    let connections = user_connections::Entity::find().filter(user_connections::Column::SourceWallet.eq(&wallet)).all(&db).await.unwrap_or_default();
+    let raw_txs = transactions::Entity::find().filter(transactions::Column::WalletAddress.eq(&wallet)).all(&db).await.unwrap_or_default();
+
+    let mut tx_rows_html = String::new();
+    for t in raw_txs {
+        let is_risky = t.tx_type == "GAMBLING" || t.tx_type == "TRANSFER_OUT";
+        let bg_color = if is_risky { "bg-red-500/[0.02]" } else { "bg-emerald-500/[0.01]" };
+        let text_color = if is_risky { "text-red-400" } else { "text-emerald-400" };
+        let badge = if is_risky { "bg-red-500/10 text-red-400" } else { "bg-emerald-500/10 text-emerald-400" };
+        
+        tx_rows_html.push_str(&format!(
+            "<tr class='{bg_color} border-b border-gray-800/30'>\
+                <td class='p-4'><span class='{badge} px-2 py-1 rounded text-[10px] font-bold'>{}</span></td>\
+                <td class='p-4 text-gray-400 font-mono'>{}...</td>\
+                <td class='p-4 text-right font-bold {text_color}'>{} SOL</td>\
+                <td class='p-4 text-gray-400 font-mono'>{}</td>\
+             </tr>",
+            t.tx_type, &t.tx_signature[0..24], t.amount_lamports as f64 / 1_000_000_000.0,
+            if is_risky { "Выявлена угроза безопасности" } else { "Легитимная транзакция" }
+        ));
+    }
+
+    let graph_html = if !connections.is_empty() {
+        format!(
+            "<div class='bg-red-500/5 border border-red-500/20 rounded-2xl p-5 mb-6'>\
+                <h3 class='text-xs font-bold text-red-400 uppercase font-mono mb-2'>⚠️ Выявлено графовое заражение риском</h3>\
+                <div class='text-xs text-gray-400 font-mono'>Кошелек связан транзакциями TRANSFER_OUT со скрытыми угрозами. Штраф: -{} баллов.</div>\
+             </div>", active_score.graph_penalty
+        )
+    } else { "".to_string() };
+
+    let final_html = format!(
+        "<div class='space-y-6 w-full font-sans'>\
+            <div class='bg-gray-900 border border-gray-800 rounded-2xl p-6 flex justify-between items-center'>\
+                <div class='space-y-1'>\
+                    <div class='text-sm text-gray-400 font-mono'>Profile: {}</div>\
+                    <div class='text-xs text-gray-500 font-mono'>Base Score: {} | Penalty: -{}</div>\
+                </div>\
+                <div class='text-right font-mono text-4xl font-black text-indigo-400'>{} pts</div>\
+            </div>\
+            {}\
+            <div class='border border-gray-800 rounded-2xl overflow-hidden bg-gray-900/20'>\
+                <table class='w-full text-left text-xs border-collapse'>\
+                    <thead><tr class='bg-gray-900/50 text-gray-400 font-mono border-b border-gray-800'><th class='p-4'>Тип</th><th class='p-4'>Сигнатура</th><th class='p-4 text-right'>Сумма</th><th class='p-4'>Анализ</th></tr></thead>\
+                    <tbody>{}</tbody>\
+                </table>\
+            </div>\
+         </div>",
+        wallet, active_score.base_score, active_score.graph_penalty, active_score.final_score, graph_html, tx_rows_html
+    );
+
+    (axum::http::StatusCode::OK, axum::response::Html(final_html)).into_response()
+}
+
 
 // Хэндлер обработки запроса скоринга
 async fn get_wallet_scoring(
