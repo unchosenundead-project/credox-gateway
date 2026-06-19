@@ -1,0 +1,11 @@
+FROM rust:1.78-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y pkg-config libssl-dev gcc make && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY . .
+RUN cargo build --release
+
+FROM gcr.io/distroless/cc-debian12
+WORKDIR /app
+EXPOSE 8080
+COPY --from=builder /app/target/release/credox-gateway .
+CMD ["./credox-gateway"]

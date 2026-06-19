@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  credox-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: credox-gateway
+    ports:
+      - "8080:8080"
+    restart: always
+    environment:
+      - DATABASE_URL=postgres://credox_admin:credox_secure_pass@192.168.0.108:5432/credox_ledger
+    networks:
+      - credox-external
+
+networks:
+  credox-external:
+    external: true
+    name: credox-network

@@ -1,7 +1,3 @@
-// Было (возможно, пропустили score):
-// use entities::{conn, tx};
-
-// СТАЛО (Явно подключаем модуль score):
 use axum::{
     Json, Router,
     extract::{Path, State},
