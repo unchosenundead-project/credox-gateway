@@ -1,4 +1,5 @@
-FROM rust:1.78-slim-bookworm AS builder
+# Используем самую свежую версию компилятора, чтобы прожевать новые стандарты экосистемы
+FROM rust:1.88-slim-bookworm AS builder
 RUN apt-get update && apt-get install -y pkg-config libssl-dev gcc make && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
