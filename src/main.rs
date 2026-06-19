@@ -1,3 +1,7 @@
+// Было (возможно, пропустили score):
+// use entities::{conn, tx};
+
+// СТАЛО (Явно подключаем модуль score):
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -11,6 +15,21 @@ use sea_orm::{
 use serde::Serialize;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Level, info};
+pub mod score {
+    use super::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, serde::Serialize)]
+    #[sea_orm(table_name = "user_scores")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub wallet_address: String,
+        pub base_score: i32,
+        pub graph_penalty: i32,
+        pub final_score: i32,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
 
 // Изолированные сущности SeaORM для чтения из общей базы
 pub mod transactions {
@@ -75,6 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Описываем роуты
     let app = Router::new()
+    .route("/api/v1/users", get(get_all_users)) 
         .route("/api/v1/scoring/:wallet", get(get_wallet_scoring))
         .layer(cors)
         .with_state(db);
@@ -171,4 +191,24 @@ async fn get_wallet_scoring(
     };
 
     (StatusCode::OK, Json(response)).into_response()
+}
+
+// ЭНДПОИНТ: Получить список всех пользователей системы скоринга
+async fn get_all_users(
+    State(db): State<DatabaseConnection>
+) -> impl IntoResponse {
+    info!("Получен запрос на получение списка всех кошельков...");
+    
+    // Выгребаем все записи из таблицы user_scores через модель SeaORM
+    match score::Entity::find().all(&db).await {
+        Ok(users) => {
+            info!("Успешно найдено {} кошельков в user_scores.", users.len());
+            // Возвращаем HTTP 200 OK и сериализованный JSON массив
+            (StatusCode::OK, Json(users)).into_response()
+        },
+        Err(e) => {
+            tracing::error!("Ошибка при чтении таблицы user_scores: {:?}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("Ошибка БД: {:?}", e)).into_response()
+        }
+    }
 }
