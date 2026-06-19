@@ -71,11 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::connect(db_url).await?;
     info!("Gateway успешно подключился к PostgreSQL.");
 
-    // Настраиваем CORS, чтобы Dioxus/React на клиенте не блокировались браузером
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = CorsLayer::permissive();
 
     // Описываем роуты
     let app = Router::new()
