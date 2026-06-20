@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
     // Подключаемся к нашей Postgres
-    let db_url = "postgres://credox_admin:credox_secure_pass@localhost:5432/credox_ledger";
+    let db_url = "postgres://credox_admin:credox_secure_pass@credox-pg:5432/credox_ledger";
     let db = Database::connect(db_url).await?;
     info!("Gateway успешно подключился к PostgreSQL.");
 
