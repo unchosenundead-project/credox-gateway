@@ -9,8 +9,12 @@ use sea_orm::{
     ColumnTrait, Database, DatabaseConnection, EntityTrait, QueryFilter, entity::prelude::*,
 };
 use serde::Serialize;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::CorsLayer;
 use tracing::{Level, info};
+
+// ====================================================================
+// 📊 СУЩНОСТИ SEAORM (МОНОЛИТНЫЕ ТАБЛИЦЫ)
+// ====================================================================
 pub mod score {
     use super::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel, serde::Serialize)]
@@ -27,7 +31,6 @@ pub mod score {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Изолированные сущности SeaORM для чтения из общей базы
 pub mod transactions {
     use super::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
@@ -64,7 +67,7 @@ pub mod user_connections {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Структура ответа для фронтенда
+// Структуры ответов для фронтенда
 #[derive(Serialize)]
 pub struct WalletScoreResponse {
     pub wallet_address: String,
@@ -77,20 +80,23 @@ pub struct WalletScoreResponse {
     pub total_transactions_count: usize,
 }
 
+// ====================================================================
+// 🏁 МЕЙН С ВЫРАВНЕННЫМИ СЕТЕВЫМИ ПУТЯМИ
+// ====================================================================
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
-    // Подключаемся к нашей Postgres
+    // Подключаемся строго по внутреннему DNS докер-сети
     let db_url = "postgres://credox_admin:credox_secure_pass@credox-pg:5432/credox_ledger";
     let db = Database::connect(db_url).await?;
     info!("Gateway успешно подключился к PostgreSQL.");
 
     let cors = CorsLayer::permissive();
 
-    // Описываем роуты
+    // Регистрируем все три необходимых роута
     let app = Router::new()
-    .route("/api/v1/users", get(get_all_users)) 
+        .route("/api/v1/users", get(get_all_users)) 
         .route("/api/v1/scoring/:wallet", get(get_wallet_scoring))
         .route("/api/v1/scoring/html/:wallet", get(get_wallet_profile_html))
         .layer(cors)
@@ -103,11 +109,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ====================================================================
+// 🛠️ ХЭНДЛЕРЫ ОБРАБОТКИ ЗАПРОСОВ (API ENDPOINTS)
+// ====================================================================
+
+// 1. Возвращает список всех кошельков в системе (то, что запрашивает левая панель Dioxus)
+async fn get_all_users(
+    State(db): State<DatabaseConnection>,
+) -> impl IntoResponse {
+    info!("Получен запрос на список всех кошельков...");
+    match score::Entity::find().all(&db).await {
+        Ok(users) => (StatusCode::OK, Json(users)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Ошибка БД: {:?}", e)).into_response(),
+    }
+}
+
+// 2. Генерирует готовый HTML-пакет аналитики рисков для правой панели Dioxus
 async fn get_wallet_profile_html(
     Path(wallet): Path<String>,
     State(db): State<DatabaseConnection>,
 ) -> impl IntoResponse {
-    let active_score = score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default().unwrap();
+    let active_score = match score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default() {
+        Some(s) => s,
+        None => return (StatusCode::NOT_FOUND, "Кошелек не найден").into_response(),
+    };
+
     let connections = user_connections::Entity::find().filter(user_connections::Column::SourceWallet.eq(&wallet)).all(&db).await.unwrap_or_default();
     let raw_txs = transactions::Entity::find().filter(transactions::Column::WalletAddress.eq(&wallet)).all(&db).await.unwrap_or_default();
 
@@ -162,15 +188,13 @@ async fn get_wallet_profile_html(
     (axum::http::StatusCode::OK, axum::response::Html(final_html)).into_response()
 }
 
-
-// Хэндлер обработки запроса скоринга
+// 3. Возвращает сырые JSON-метрики поведения для REST-клиентов
 async fn get_wallet_scoring(
     Path(wallet): Path<String>,
     State(db): State<DatabaseConnection>,
 ) -> impl IntoResponse {
     info!("Получен запрос скоринга для кошелька: {}", wallet);
 
-    // 1. Вытягиваем все транзакции данного кошелька
     let txs = match transactions::Entity::find()
         .filter(transactions::Column::WalletAddress.eq(&wallet))
         .all(&db)
@@ -180,21 +204,14 @@ async fn get_wallet_scoring(
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Ошибка БД").into_response(),
     };
 
-    // Если транзакций нет, проверим, может это системный вольт или пустой юзер
-    if txs.is_empty() {
-        // Проверим, шлет ли этот кошелек кому-то деньги по графу
-        let conns = user_connections::Entity::find()
-            .filter(user_connections::Column::SourceWallet.eq(&wallet))
-            .all(&db)
-            .await
-            .unwrap_or_default();
+    let conns = user_connections::Entity::find()
+        .filter(user_connections::Column::SourceWallet.eq(&wallet))
+        .all(&db)
+        .await
+        .unwrap_or_default();
 
-        if conns.is_empty() {
-            return (StatusCode::NOT_FOUND, "Кошелек не найден в леджере").into_response();
-        }
-    }
+    let score_record = score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default();
 
-    // 2. Рассчитываем метрики поведения на лету
     let mut total_income_lamports = 0i64;
     let mut total_gambling_lamports = 0i64;
 
@@ -206,66 +223,21 @@ async fn get_wallet_scoring(
         }
     }
 
-    let mut base_score = 750;
-    if total_income_lamports > 0 {
-        let ratio = (total_gambling_lamports as f64) / (total_income_lamports as f64);
-        if ratio > 0.5 {
-            base_score -= 400;
-        }
-    } else if total_gambling_lamports > 0 {
-        base_score -= 450;
-    }
-
-    // 3. Вытягиваем ребра графа рисков (кому этот кошелек шлет деньги)
-    let conns = user_connections::Entity::find()
-        .filter(user_connections::Column::SourceWallet.eq(&wallet))
-        .all(&db)
-        .await
-        .unwrap_or_default();
-
-    // Для простоты шлюза: если есть хоть одна связь в нашей MVP базе (а там лежат только связи с лудоманами),
-    // применяем штраф графового заражения
-    let mut graph_penalty = 0;
-    if !conns.is_empty() {
-        graph_penalty = 180;
-    }
-
-    let final_score = base_score - graph_penalty;
-
-    // Переводим лампорты в SOL для красивого отображения на фронте (1 SOL = 10^9 Lamports)
-    let total_income_sol = total_income_lamports as f64 / 1_000_000_000.0;
-    let total_gambling_sol = total_gambling_lamports as f64 / 1_000_000_000.0;
+    let (base, penalty, final_s) = match score_record {
+        Some(s) => (s.base_score, s.graph_penalty, s.final_score),
+        None => (750, 0, 750),
+    };
 
     let response = WalletScoreResponse {
         wallet_address: wallet,
-        base_score,
-        graph_penalty,
-        final_score,
-        total_income_sol,
-        total_gambling_sol,
+        base_score: base,
+        graph_penalty: penalty,
+        final_score: final_s,
+        total_income_sol: total_income_lamports as f64 / 1_000_000_000.0,
+        total_gambling_sol: total_gambling_lamports as f64 / 1_000_000_000.0,
         risk_connections: conns,
         total_transactions_count: txs.len(),
     };
 
     (StatusCode::OK, Json(response)).into_response()
-}
-
-// ЭНДПОИНТ: Получить список всех пользователей системы скоринга
-async fn get_all_users(
-    State(db): State<DatabaseConnection>
-) -> impl IntoResponse {
-    info!("Получен запрос на получение списка всех кошельков...");
-    
-    // Выгребаем все записи из таблицы user_scores через модель SeaORM
-    match score::Entity::find().all(&db).await {
-        Ok(users) => {
-            info!("Успешно найдено {} кошельков в user_scores.", users.len());
-            // Возвращаем HTTP 200 OK и сериализованный JSON массив
-            (StatusCode::OK, Json(users)).into_response()
-        },
-        Err(e) => {
-            tracing::error!("Ошибка при чтении таблицы user_scores: {:?}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Ошибка БД: {:?}", e)).into_response()
-        }
-    }
 }
