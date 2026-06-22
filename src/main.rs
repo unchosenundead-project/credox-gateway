@@ -137,24 +137,41 @@ async fn get_wallet_profile_html(
     let connections = user_connections::Entity::find().filter(user_connections::Column::SourceWallet.eq(&wallet)).all(&db).await.unwrap_or_default();
     let raw_txs = transactions::Entity::find().filter(transactions::Column::WalletAddress.eq(&wallet)).all(&db).await.unwrap_or_default();
 
-    let mut tx_rows_html = String::new();
-    for t in raw_txs {
-        let is_risky = t.tx_type == "GAMBLING" || t.tx_type == "TRANSFER_OUT";
-        let bg_color = if is_risky { "bg-red-500/[0.02]" } else { "bg-emerald-500/[0.01]" };
-        let text_color = if is_risky { "text-red-400" } else { "text-emerald-400" };
-        let badge = if is_risky { "bg-red-500/10 text-red-400" } else { "bg-emerald-500/10 text-emerald-400" };
-        
-        tx_rows_html.push_str(&format!(
-            "<tr class='{bg_color} border-b border-gray-800/30'>\
-                <td class='p-4'><span class='{badge} px-2 py-1 rounded text-[10px] font-bold'>{}</span></td>\
-                <td class='p-4 text-gray-400 font-mono'>{}...</td>\
-                <td class='p-4 text-right font-bold {text_color}'>{} SOL</td>\
-                <td class='p-4 text-gray-400 font-mono'>{}</td>\
-             </tr>",
-            t.tx_type, &t.tx_signature[0..24], t.amount_lamports as f64 / 1_000_000_000.0,
-            if is_risky { "Выявлена угроза безопасности" } else { "Легитимная транзакция" }
-        ));
+        let mut tx_rows_html = String::new();
+    
+    // Если у пользователя вообще нет финансовых транзакций (как у Aion)
+    if raw_txs.is_empty() || (raw_txs.len() == 1 && raw_txs[0].tx_type == "ACCOUNT_CREATED") {
+        tx_rows_html.push_str(
+            "<tr>\
+                <td colspan='4' class='p-8 text-center text-gray-500 font-mono text-xs'>\
+                    ℹ️ Финансовая история пуста. Кошелек недавно зарегистрирован в Web3-сети.\
+                </td>\
+             </tr>"
+        );
+    } else {
+        // Если транзакции есть — рендерим их как обычно
+        for t in raw_txs {
+            // Пропускаем чисто системное событие создания, чтобы оно не мусорило в финансовой таблице
+            if t.tx_type == "ACCOUNT_CREATED" { continue; }
+
+            let is_risky = t.tx_type == "GAMBLING" || t.tx_type == "TRANSFER_OUT";
+            let bg_color = if is_risky { "bg-red-500/[0.02]" } else { "bg-emerald-500/[0.01]" };
+            let text_color = if is_risky { "text-red-400" } else { "text-emerald-400" };
+            let badge = if is_risky { "bg-red-500/10 text-red-400" } else { "bg-emerald-500/10 text-emerald-400" };
+            
+            tx_rows_html.push_str(&format!(
+                "<tr class='{bg_color} border-b border-gray-800/30'>\
+                    <td class='p-4'><span class='{badge} px-2 py-1 rounded text-[10px] font-bold'>{}</span></td>\
+                    <td class='p-4 text-gray-400 font-mono'>{}...</td>\
+                    <td class='p-4 text-right font-bold {text_color}'>{} SOL</td>\
+                    <td class='p-4 text-gray-400 font-mono'>{}</td>\
+                 </tr>",
+                t.tx_type, &t.tx_signature[0..std::cmp::min(24, t.tx_signature.len())], t.amount_lamports as f64 / 1_000_000_000.0,
+                if is_risky { "Выявлена угроза безопасности" } else { "Легитимная транзакция" }
+            ));
+        }
     }
+
 
     let graph_html = if !connections.is_empty() {
         format!(
