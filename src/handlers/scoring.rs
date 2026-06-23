@@ -34,13 +34,34 @@ pub async fn get_wallet_profile_html(
 ) -> impl IntoResponse {
     info!("Запрос HTML-профиля для кошелька: {}", wallet);
 
+    // 1. Проверяем, есть ли у кошелька системные транзакции (например, ACCOUNT_CREATED как у Aion)
+    let has_txs = transactions::Entity::find()
+        .filter(transactions::Column::WalletAddress.eq(&wallet))
+        .all(&db)
+        .await
+        .unwrap_or_default();
+
+    // 2. Ищем посчитанный скоринг в базе
     let active_score = match score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default() {
         Some(s) => s,
-        None => score::Model {
-            wallet_address: wallet.clone(),
-            base_score: 750,
-            graph_penalty: 0,
-            final_score: 750,
+        None => {
+            // Если в user_scores пусто, но в транзакциях есть след (это Aion)
+            if !has_txs.is_empty() {
+                score::Model {
+                    wallet_address: wallet.clone(),
+                    base_score: 300, // 👈 Новым Web3-кошелькам без истории даем базовый стартовый скор 300!
+                    graph_penalty: 0,
+                    final_score: 300,
+                }
+            } else {
+                // Если кошелек вообще левый/технический
+                score::Model {
+                    wallet_address: wallet.clone(),
+                    base_score: 750,
+                    graph_penalty: 0,
+                    final_score: 750,
+                }
+            }
         }
     };
 
