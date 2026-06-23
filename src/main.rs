@@ -1,88 +1,12 @@
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
-    routing::get,
-};
-use sea_orm::{
-    ColumnTrait, Database, DatabaseConnection, EntityTrait, QueryFilter, entity::prelude::*,
-};
-use serde::Serialize;
+mod models;
+mod handlers;
+
+use axum::{routing::get, Router};
+use sea_orm::Database;
 use tower_http::cors::CorsLayer;
-use tracing::{Level, info};
+use tracing::{info, Level};
+use handlers::scoring::{get_all_users, get_wallet_profile_html, get_wallet_scoring};
 
-// ====================================================================
-// 📊 СУЩНОСТИ SEAORM (МОНОЛИТНЫЕ ТАБЛИЦЫ)
-// ====================================================================
-pub mod score {
-    use super::*;
-    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, serde::Serialize)]
-    #[sea_orm(table_name = "user_scores")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub wallet_address: String,
-        pub base_score: i32,
-        pub graph_penalty: i32,
-        pub final_score: i32,
-    }
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod transactions {
-    use super::*;
-    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
-    #[sea_orm(table_name = "transactions")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub tx_signature: String,
-        pub wallet_address: String,
-        pub counterparty: String,
-        pub tx_type: String,
-        pub amount_lamports: i64,
-        pub block_time: i64,
-        pub slot: i64,
-    }
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod user_connections {
-    use super::*;
-    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
-    #[sea_orm(table_name = "user_connections")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub source_wallet: String,
-        pub destination_wallet: String,
-        pub total_volume_lamports: i64,
-        pub connection_risk_weight: f32,
-    }
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-// Структуры ответов для фронтенда
-#[derive(Serialize)]
-pub struct WalletScoreResponse {
-    pub wallet_address: String,
-    pub base_score: i32,
-    pub graph_penalty: i32,
-    pub final_score: i32,
-    pub total_income_sol: f64,
-    pub total_gambling_sol: f64,
-    pub risk_connections: Vec<user_connections::Model>,
-    pub total_transactions_count: usize,
-}
-
-// ====================================================================
-// 🏁 МЕЙН С ВЫРАВНЕННЫМИ СЕТЕВЫМИ ПУТЯМИ
-// ====================================================================
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
@@ -94,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cors = CorsLayer::permissive();
 
-    // Регистрируем все три необходимых роута
+    // Чистая, декларативная карта эндпоинтов
     let app = Router::new()
         .route("/api/v1/users", get(get_all_users)) 
         .route("/api/v1/scoring/:wallet", get(get_wallet_scoring))
@@ -107,154 +31,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app).await?;
 
     Ok(())
-}
-
-// ====================================================================
-// 🛠️ ХЭНДЛЕРЫ ОБРАБОТКИ ЗАПРОСОВ (API ENDPOINTS)
-// ====================================================================
-
-// 1. Возвращает список всех кошельков в системе (то, что запрашивает левая панель Dioxus)
-async fn get_all_users(
-    State(db): State<DatabaseConnection>,
-) -> impl IntoResponse {
-    info!("Получен запрос на список всех кошельков...");
-    match score::Entity::find().all(&db).await {
-        Ok(users) => (StatusCode::OK, Json(users)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Ошибка БД: {:?}", e)).into_response(),
-    }
-}
-
-// 2. Генерирует готовый HTML-пакет аналитики рисков для правой панели Dioxus
-async fn get_wallet_profile_html(
-    Path(wallet): Path<String>,
-    State(db): State<DatabaseConnection>,
-) -> impl IntoResponse {
-    let active_score = match score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default() {
-        Some(s) => s,
-        None => return (StatusCode::NOT_FOUND, "Кошелек не найден").into_response(),
-    };
-
-    let connections = user_connections::Entity::find().filter(user_connections::Column::SourceWallet.eq(&wallet)).all(&db).await.unwrap_or_default();
-    let raw_txs = transactions::Entity::find().filter(transactions::Column::WalletAddress.eq(&wallet)).all(&db).await.unwrap_or_default();
-
-        let mut tx_rows_html = String::new();
-    
-    // Если у пользователя вообще нет финансовых транзакций (как у Aion)
-    if raw_txs.is_empty() || (raw_txs.len() == 1 && raw_txs[0].tx_type == "ACCOUNT_CREATED") {
-        tx_rows_html.push_str(
-            "<tr>\
-                <td colspan='4' class='p-8 text-center text-gray-500 font-mono text-xs'>\
-                    ℹ️ Финансовая история пуста. Кошелек недавно зарегистрирован в Web3-сети.\
-                </td>\
-             </tr>"
-        );
-    } else {
-        // Если транзакции есть — рендерим их как обычно
-        for t in raw_txs {
-            // Пропускаем чисто системное событие создания, чтобы оно не мусорило в финансовой таблице
-            if t.tx_type == "ACCOUNT_CREATED" { continue; }
-
-            let is_risky = t.tx_type == "GAMBLING" || t.tx_type == "TRANSFER_OUT";
-            let bg_color = if is_risky { "bg-red-500/[0.02]" } else { "bg-emerald-500/[0.01]" };
-            let text_color = if is_risky { "text-red-400" } else { "text-emerald-400" };
-            let badge = if is_risky { "bg-red-500/10 text-red-400" } else { "bg-emerald-500/10 text-emerald-400" };
-            
-            tx_rows_html.push_str(&format!(
-                "<tr class='{bg_color} border-b border-gray-800/30'>\
-                    <td class='p-4'><span class='{badge} px-2 py-1 rounded text-[10px] font-bold'>{}</span></td>\
-                    <td class='p-4 text-gray-400 font-mono'>{}...</td>\
-                    <td class='p-4 text-right font-bold {text_color}'>{} SOL</td>\
-                    <td class='p-4 text-gray-400 font-mono'>{}</td>\
-                 </tr>",
-                t.tx_type, &t.tx_signature[0..std::cmp::min(24, t.tx_signature.len())], t.amount_lamports as f64 / 1_000_000_000.0,
-                if is_risky { "Выявлена угроза безопасности" } else { "Легитимная транзакция" }
-            ));
-        }
-    }
-
-
-    let graph_html = if !connections.is_empty() {
-        format!(
-            "<div class='bg-red-500/5 border border-red-500/20 rounded-2xl p-5 mb-6'>\
-                <h3 class='text-xs font-bold text-red-400 uppercase font-mono mb-2'>⚠️ Выявлено графовое заражение риском</h3>\
-                <div class='text-xs text-gray-400 font-mono'>Кошелек связан транзакциями TRANSFER_OUT со скрытыми угрозами. Штраф: -{} баллов.</div>\
-             </div>", active_score.graph_penalty
-        )
-    } else { "".to_string() };
-
-    let final_html = format!(
-        "<div class='space-y-6 w-full font-sans'>\
-            <div class='bg-gray-900 border border-gray-800 rounded-2xl p-6 flex justify-between items-center'>\
-                <div class='space-y-1'>\
-                    <div class='text-sm text-gray-400 font-mono'>Profile: {}</div>\
-                    <div class='text-xs text-gray-500 font-mono'>Base Score: {} | Penalty: -{}</div>\
-                </div>\
-                <div class='text-right font-mono text-4xl font-black text-indigo-400'>{} pts</div>\
-            </div>\
-            {}\
-            <div class='border border-gray-800 rounded-2xl overflow-hidden bg-gray-900/20'>\
-                <table class='w-full text-left text-xs border-collapse'>\
-                    <thead><tr class='bg-gray-900/50 text-gray-400 font-mono border-b border-gray-800'><th class='p-4'>Тип</th><th class='p-4'>Сигнатура</th><th class='p-4 text-right'>Сумма</th><th class='p-4'>Анализ</th></tr></thead>\
-                    <tbody>{}</tbody>\
-                </table>\
-            </div>\
-         </div>",
-        wallet, active_score.base_score, active_score.graph_penalty, active_score.final_score, graph_html, tx_rows_html
-    );
-
-    (axum::http::StatusCode::OK, axum::response::Html(final_html)).into_response()
-}
-
-// 3. Возвращает сырые JSON-метрики поведения для REST-клиентов
-async fn get_wallet_scoring(
-    Path(wallet): Path<String>,
-    State(db): State<DatabaseConnection>,
-) -> impl IntoResponse {
-    info!("Получен запрос скоринга для кошелька: {}", wallet);
-
-    let txs = match transactions::Entity::find()
-        .filter(transactions::Column::WalletAddress.eq(&wallet))
-        .all(&db)
-        .await
-    {
-        Ok(t) => t,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Ошибка БД").into_response(),
-    };
-
-    let conns = user_connections::Entity::find()
-        .filter(user_connections::Column::SourceWallet.eq(&wallet))
-        .all(&db)
-        .await
-        .unwrap_or_default();
-
-    let score_record = score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default();
-
-    let mut total_income_lamports = 0i64;
-    let mut total_gambling_lamports = 0i64;
-
-    for tx in &txs {
-        if tx.tx_type == "INCOME" || tx.tx_type == "DEPOSIT" {
-            total_income_lamports += tx.amount_lamports;
-        } else if tx.tx_type == "GAMBLING" {
-            total_gambling_lamports += tx.amount_lamports;
-        }
-    }
-
-    let (base, penalty, final_s) = match score_record {
-        Some(s) => (s.base_score, s.graph_penalty, s.final_score),
-        None => (750, 0, 750),
-    };
-
-    let response = WalletScoreResponse {
-        wallet_address: wallet,
-        base_score: base,
-        graph_penalty: penalty,
-        final_score: final_s,
-        total_income_sol: total_income_lamports as f64 / 1_000_000_000.0,
-        total_gambling_sol: total_gambling_lamports as f64 / 1_000_000_000.0,
-        risk_connections: conns,
-        total_transactions_count: txs.len(),
-    };
-
-    (StatusCode::OK, Json(response)).into_response()
 }
