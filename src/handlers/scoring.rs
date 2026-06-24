@@ -27,40 +27,20 @@ pub async fn get_all_users(
     }
 }
 
-// Handler 2: HTML витрина аналитики рисков (Правая панель)
 pub async fn get_wallet_profile_html(
     Path(wallet): Path<String>,
     State(db): State<DatabaseConnection>,
 ) -> impl IntoResponse {
     info!("Запрос HTML-профиля для кошелька: {}", wallet);
 
-    // 1. Проверяем, есть ли у кошелька системные транзакции (например, ACCOUNT_CREATED как у Aion)
-    let has_txs = transactions::Entity::find()
-        .filter(transactions::Column::WalletAddress.eq(&wallet))
-        .all(&db)
-        .await
-        .unwrap_or_default();
-
-    // 2. Ищем посчитанный скоринг в базе
     let active_score = match score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default() {
         Some(s) => s,
         None => {
-            // Если в user_scores пусто, но в транзакциях есть след (это Aion)
+            let has_txs = transactions::Entity::find().filter(transactions::Column::WalletAddress.eq(&wallet)).all(&db).await.unwrap_or_default();
             if !has_txs.is_empty() {
-                score::Model {
-                    wallet_address: wallet.clone(),
-                    base_score: 300, // 👈 Новым Web3-кошелькам без истории даем базовый стартовый скор 300!
-                    graph_penalty: 0,
-                    final_score: 300,
-                }
+                score::Model { wallet_address: wallet.clone(), base_score: 300, graph_penalty: 0, final_score: 300 }
             } else {
-                // Если кошелек вообще левый/технический
-                score::Model {
-                    wallet_address: wallet.clone(),
-                    base_score: 750,
-                    graph_penalty: 0,
-                    final_score: 750,
-                }
+                score::Model { wallet_address: wallet.clone(), base_score: 750, graph_penalty: 0, final_score: 750 }
             }
         }
     };
@@ -77,36 +57,105 @@ pub async fn get_wallet_profile_html(
         .await
         .unwrap_or_default();
 
+    // 🟢🟡🔴 Динамический расчет цвета для главного рейтинга (pts)
+    let (score_color, score_status) = if active_score.final_score < 400 {
+        ("text-red-500", "CRITICAL RISK")
+    } else if active_score.final_score <= 650 {
+        ("text-amber-500", "WARNING / INFECTED")
+    } else {
+        ("text-emerald-500", "TRUSTED WEB3 PROFILE")
+    };
+
     let mut tx_rows_html = String::new();
     if raw_txs.is_empty() {
         tx_rows_html.push_str("<tr><td colspan='4' class='p-8 text-center text-gray-500 font-mono text-xs'>ℹ️ Финансовая история пуста. Кошелек недавно зарегистрирован в Web3-сети.</td></tr>");
     } else {
         for t in raw_txs {
             if t.tx_type == "ACCOUNT_CREATED" { continue; }
-            let is_risky = t.tx_type == "GAMBLING" || t.tx_type == "TRANSFER_OUT";
-            let bg_color = if is_risky { "bg-red-500/[0.02]" } else { "bg-emerald-500/[0.01]" };
-            let text_color = if is_risky { "text-red-400" } else { "text-emerald-400" };
-            let badge = if is_risky { "bg-red-500/10 text-red-400" } else { "bg-emerald-500/10 text-emerald-400" };
+
+            // 🎨 Логика цветовой раскраски для каждой отдельной транзакции
+            let (bg_color, text_color, badge_style, analysis_text) = match t.tx_type.as_str() {
+                "GAMBLING" => (
+                    "bg-red-950/20", 
+                    "text-red-400", 
+                    "bg-red-500/10 border border-red-500/20 text-red-400", 
+                    "🚫 КРИТИЧЕСКАЯ ЛУДОМАНИЯ / СЛИВ В КАЗИНО"
+                ),
+                "TRANSFER_OUT" => (
+                    "bg-amber-950/10", 
+                    "text-amber-400", 
+                    "bg-amber-500/10 border border-amber-500/20 text-amber-400", 
+                    "⚠️ ПОДОЗРИТЕЛЬНЫЙ ВЫВОД / РИСК ЗАРАЖЕНИЯ ГРАФА"
+                ),
+                "INCOME" | "DEPOSIT" => (
+                    "bg-emerald-950/10", 
+                    "text-emerald-400", 
+                    "bg-emerald-500/10 border border-emerald-500/20 text-emerald-400", 
+                    "✅ ЛЕГИТИМНЫЙ ПРИХОД / СТАБИЛЬНЫЙ БАЛАНС"
+                ),
+                _ => (
+                    "bg-gray-900/50", 
+                    "text-gray-400", 
+                    "bg-gray-500/10 text-gray-400", 
+                    "Системная транзакция"
+                )
+            };
             
             tx_rows_html.push_str(&format!(
-                "<tr class='{bg_color} border-b border-gray-800/30'><td class='p-4'><span class='{badge} px-2 py-1 rounded text-[10px] font-bold'>{}</span></td><td class='p-4 text-gray-400 font-mono'>{}...</td><td class='p-4 text-right font-bold {text_color}'>{} SOL</td><td class='p-4 text-gray-400 font-mono'>{}</td></tr>",
-                t.tx_type, &t.tx_signature[0..std::cmp::min(24, t.tx_signature.len())], t.amount_lamports as f64 / 1_000_000_000.0,
-                if is_risky { "Выявлена угроза безопасности" } else { "Легитимная транзакция" }
+                "<tr class='{bg_color} border-b border-gray-800/40 font-mono text-xs transition-colors hover:bg-gray-800/10'>\
+                    <td class='p-4'><span class='{badge_style} px-2 py-0.5 rounded text-[10px] font-bold tracking-wider'>{}</span></td>\
+                    <td class='p-4 text-gray-500'>{}...</td>\
+                    <td class='p-4 text-right font-bold {text_color}'>{} SOL</td>\
+                    <td class='p-4 font-semibold {text_color}'>{}</td>\
+                 </tr>",
+                t.tx_type, &t.tx_signature[0..std::cmp::min(24, t.tx_signature.len())], t.amount_lamports as f64 / 1_000_000_000.0, analysis_text
             ));
         }
     }
 
     let graph_html = if !connections.is_empty() {
-        format!("<div class='bg-red-500/5 border border-red-500/20 rounded-2xl p-5 mb-6'><h3 class='text-xs font-bold text-red-400 uppercase font-mono mb-2'>⚠️ Выявлено графовое заражение риском</h3><div class='text-xs text-gray-400 font-mono'>Кошелек связан транзакциями TRANSFER_OUT со скрытыми угрозами. Штраф: -{} баллов.</div></div>", active_score.graph_penalty)
+        format!(
+            "<div class='bg-amber-500/5 border border-amber-500/20 rounded-2xl p-5 mb-6 font-mono'>\
+                <h3 class='text-xs font-bold text-amber-400 uppercase tracking-wider mb-2'>⚠️ ВЫЯВЛЕНО ГРАФОВОЕ ЗАРАЖЕНИЕ РИСКОМ</h3>\
+                <div class='text-xs text-gray-400'>Кошелек связан прямыми транзакциями TRANSFER_OUT со скрытыми угрозами или нелегальными хабами. Наложен штраф: <span class='text-amber-400 font-bold'>-{} баллов</span>.</div>\
+             </div>", active_score.graph_penalty
+        )
     } else { "".to_string() };
 
     let final_html = format!(
-        "<div class='space-y-6 w-full font-sans'><div class='bg-gray-900 border border-gray-800 rounded-2xl p-6 flex justify-between items-center'><div class='space-y-1'><div class='text-sm text-gray-400 font-mono'>Profile: {}</div><div class='text-xs text-gray-500 font-mono'>Base Score: {} | Penalty: -{}</div></div><div class='text-right font-mono text-4xl font-black text-indigo-400'>{} pts</div></div>{}<div class='border border-gray-800 rounded-2xl overflow-hidden bg-gray-900/20'><table class='w-full text-left text-xs border-collapse'><thead><tr class='bg-gray-900/50 text-gray-400 font-mono border-b border-gray-800'><th class='p-4'>Тип</th><th class='p-4'>Сигнатура</th><th class='p-4 text-right'>Сумма</th><th class='p-4'>Анализ</th></tr></thead><tbody>{}</tbody></table></div></div>",
-        wallet, active_score.base_score, active_score.graph_penalty, active_score.final_score, graph_html, tx_rows_html
+        "<div class='space-y-6 w-full font-mono text-gray-300'>\
+            <div class='bg-gray-950 border border-gray-800/80 rounded-2xl p-6 flex justify-between items-center shadow-2xl'>\
+                <div class='space-y-2'>\
+                    <div class='text-xs text-gray-500 uppercase tracking-widest'>Web3 Risk Profile Explorer</div>\
+                    <div class='text-sm text-gray-400 break-all select-all bg-gray-900/50 px-3 py-1.5 rounded border border-gray-800/50'>ADDR: {}</div>\
+                    <div class='text-xs text-gray-500'>Base Metrics: <span class='text-gray-400'>{}</span> | Graph Penalty: <span class='text-amber-500'>-{}</span></div>\
+                </div>\
+                <div class='text-right px-4 py-2 bg-gray-900/40 rounded-xl border border-gray-800/30'>\
+                    <div class='text-xs font-bold {score_color} tracking-widest uppercase mb-1'>{}</div>\
+                    <div class='text-4xl font-black {score_color} tracking-tighter'>{} pts</div>\
+                </div>\
+            </div>\
+            {}\
+            <div class='border border-gray-800/80 rounded-2xl overflow-hidden bg-gray-950 shadow-2xl'>\
+                <table class='w-full text-left text-xs border-collapse'>\
+                    <thead>\
+                        <tr class='bg-gray-900/80 text-gray-400 font-bold border-b border-gray-800'>\
+                            <th class='p-4 tracking-wider'>ОПЕРАЦИЯ</th>\
+                            <th class='p-4 tracking-wider'>СИГНАТУРА БЛОКА</th>\
+                            <th class='p-4 text-right tracking-wider'>ОБЪЕМ</th>\
+                            <th class='p-4 tracking-wider'>АНТИФРОД АНАЛИЗ КАНАЛА</th>\
+                        </tr>\
+                    </thead>\
+                    <tbody>{}</tbody>\
+                </table>\
+            </div>\
+         </div>",
+        active_score.wallet_address, active_score.base_score, active_score.graph_penalty, score_status, active_score.final_score, graph_html, tx_rows_html
     );
 
     (StatusCode::OK, axum::response::Html(final_html)).into_response()
 }
+
 
 // Handler 3: Сырые JSON-данные для REST-запросов
 pub async fn get_wallet_scoring(
