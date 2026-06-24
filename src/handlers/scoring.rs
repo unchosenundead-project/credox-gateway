@@ -33,20 +33,45 @@ pub async fn get_wallet_profile_html(
 ) -> impl IntoResponse {
     info!("Запрос HTML-профиля для кошелька: {}", wallet);
 
+        // 1. Сначала выгребаем ВСЕ транзакции кошелька
+    let raw_txs = transactions::Entity::find()
+        .filter(
+            Condition::any()
+                .add(transactions::Column::WalletAddress.eq(&wallet))
+                .add(transactions::Column::Counterparty.eq(&wallet))
+        )
+        .all(&db)
+        .await
+        .unwrap_or_default();
+
+    // 2. Ищем посчитанный скоринг в базе. Если риск-воркер еще не обновил — считаем на лету!
     let active_score = match score::Entity::find_by_id(&wallet).one(&db).await.unwrap_or_default() {
         Some(s) => s,
         None => {
-            let has_txs = transactions::Entity::find().filter(transactions::Column::WalletAddress.eq(&wallet)).all(&db).await.unwrap_or_default();
-            if !has_txs.is_empty() {
-                score::Model { wallet_address: wallet.clone(), base_score: 300, graph_penalty: 0, final_score: 300 }
+            // Проверяем: если это Aion (есть транзакция создания аккаунта, но нет финансовой истории)
+            let is_new_account = raw_txs.iter().any(|t| t.tx_type == "ACCOUNT_CREATED");
+            if is_new_account {
+                score::Model {
+                    wallet_address: wallet.clone(),
+                    base_score: 300, // 👈 Новым Web3-профилям без истории даем базовый стартовый скор 300!
+                    graph_penalty: 0,
+                    final_score: 300,
+                }
             } else {
-                score::Model { wallet_address: wallet.clone(), base_score: 750, graph_penalty: 0, final_score: 750 }
+                // Если кошелек вообще левый/технический/пустой
+                score::Model {
+                    wallet_address: wallet.clone(),
+                    base_score: 750,
+                    graph_penalty: 0,
+                    final_score: 750,
+                }
             }
         }
     };
 
     let connections = user_connections::Entity::find().filter(user_connections::Column::SourceWallet.eq(&wallet)).all(&db).await.unwrap_or_default();
-    
+
+
     let raw_txs = transactions::Entity::find()
         .filter(
             Condition::any()
